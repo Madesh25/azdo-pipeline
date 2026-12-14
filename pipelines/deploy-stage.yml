@@ -1,0 +1,36 @@
+parameters:
+  - name: stageName
+    type: string
+  - name: env
+    type: string
+  - name: dependsOn
+    type: object
+  - name: serviceConnection
+    type: string
+
+stages:
+  - stage: ${{ parameters.stageName }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: deploy
+        environment: ${{ parameters.env }}  # the approval on "prod" is set in the UI
+        variables:
+          digest: $[ stageDependencies.Build.build.outputs['push.digest'] ]
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: AzureCLI@2
+                  displayName: Deploy, smoke test, roll back on failure
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: scriptPath
+                    scriptPath: scripts/deploy.sh
+                    arguments: ${{ parameters.env }} $(digest) $(Build.BuildId)
+                  env:
+                    RG: $(resourceGroup)
+                    ACR_NAME: $(acrName)
+                    IMAGE_NAME: $(imageName)

@@ -1,0 +1,65 @@
+# The Test stage of azure-pipelines.yml, run on GitHub too, so every pull request here gets
+# the same checks. Building, scanning the image and deploying stay in Azure DevOps.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: pip install -r app/requirements-dev.txt
+
+      - name: Lint Python
+        run: ruff check app
+
+      - name: Unit tests
+        run: python -m pytest app/tests
+
+      - name: Test the deploy and rollback script
+        run: bash tests/test_deploy.sh
+
+      - name: shellcheck
+        run: shellcheck scripts/*.sh tests/*.sh
+
+      - name: Lint Dockerfile
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLo hadolint https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64
+          echo "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507  hadolint" | sha256sum -c -
+          chmod +x hadolint
+          ./hadolint "$GITHUB_WORKSPACE/app/Dockerfile"
+
+      - name: Install Trivy 0.76.2 (pinned, checksum checked)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          file=trivy_0.76.2_Linux-64bit.tar.gz
+          curl -fsSLo "$file" "https://github.com/aquasecurity/trivy/releases/download/v0.76.2/$file"
+          echo "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf  $file" | sha256sum -c -
+          tar xzf "$file" trivy
+          sudo install trivy /usr/local/bin/trivy
+
+      - name: Scan repo for secrets and misconfiguration
+        run: trivy fs --scanners secret,misconfig --severity HIGH,CRITICAL --exit-code 1 .
+
+      - name: Compile Bicep
+        run: |
+          set -euo pipefail
+          az bicep install
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+          az bicep build --file infra/app.bicep --stdout > /dev/null
