@@ -1,0 +1,12 @@
+# Pinned version and checksum. Trivy releases were tampered with in March 2026,
+# so never install "latest" here.
+steps:
+  - script: |
+      set -euo pipefail
+      cd "$(Agent.TempDirectory)"
+      file=trivy_0.76.2_Linux-64bit.tar.gz
+      curl -fsSLo "$file" "https://github.com/aquasecurity/trivy/releases/download/v0.76.2/$file"
+      echo "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf  $file" | sha256sum -c -
+      tar xzf "$file" trivy
+      sudo install trivy /usr/local/bin/trivy
+    displayName: Install Trivy 0.76.2

@@ -1,0 +1,104 @@
+# Test -> Build and scan -> Staging -> Prod (manual approval)
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+variables:
+  serviceConnection: sc-portfolio
+  resourceGroup: rg-portfolio-azdo
+  acrName: CHANGEME  # same value you pass to scripts/setup.sh
+  imageName: demo-app
+
+pool:
+  vmImage: ubuntu-24.04
+
+stages:
+  - stage: Test
+    jobs:
+      - job: test
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.13"
+          - script: pip install -r app/requirements-dev.txt
+            displayName: Install dependencies
+          - script: ruff check app
+            displayName: Lint Python
+          - script: python -m pytest app/tests --junitxml=test-results.xml
+            displayName: Unit tests
+          - script: bash tests/test_deploy.sh
+            displayName: Test the deploy and rollback script
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFiles: test-results.xml
+          - script: |
+              set -euo pipefail
+              cd "$(Agent.TempDirectory)"
+              curl -fsSLo hadolint https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64
+              echo "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507  hadolint" | sha256sum -c -
+              chmod +x hadolint
+              ./hadolint "$(Build.SourcesDirectory)/app/Dockerfile"
+            displayName: Lint Dockerfile
+          - template: pipelines/install-trivy.yml
+          - script: trivy fs --scanners secret,misconfig --severity HIGH,CRITICAL --exit-code 1 .
+            displayName: Scan repo for secrets and misconfiguration
+          - script: |
+              set -euo pipefail
+              az bicep build --file infra/main.bicep --stdout > /dev/null
+              az bicep build --file infra/app.bicep --stdout > /dev/null
+            displayName: Compile Bicep
+
+  - stage: Build
+    displayName: Build and scan
+    dependsOn: Test
+    jobs:
+      - job: build
+        variables:
+          localImage: $(imageName):$(Build.BuildId)
+        steps:
+          - template: pipelines/install-trivy.yml
+          - script: docker build --pull -t "$(localImage)" app
+            displayName: Build image
+          - script: trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$(localImage)"
+            displayName: Vulnerability gate
+          - script: trivy image --format cyclonedx --output "$(Build.ArtifactStagingDirectory)/sbom.cdx.json" "$(localImage)"
+            displayName: Create SBOM
+          - publish: $(Build.ArtifactStagingDirectory)/sbom.cdx.json
+            artifact: sbom
+          # Push only after the gate, and never for a pull request
+          - task: AzureCLI@2
+            name: push
+            displayName: Push image and record digest
+            condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+            inputs:
+              azureSubscription: ${{ variables.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az acr login --name "$(acrName)"
+                server=$(az acr show --name "$(acrName)" --query loginServer -o tsv)
+                docker tag "$(localImage)" "$server/$(localImage)"
+                docker push "$server/$(localImage)"
+                digest=$(az acr repository show --name "$(acrName)" --image "$(localImage)" --query digest -o tsv)
+                echo "##vso[task.setvariable variable=digest;isOutput=true]$digest"
+
+  - template: pipelines/deploy-stage.yml
+    parameters:
+      stageName: Staging
+      env: staging
+      dependsOn: [Build]
+      serviceConnection: ${{ variables.serviceConnection }}
+
+  # dependsOn keeps Build so Prod can read the same digest
+  - template: pipelines/deploy-stage.yml
+    parameters:
+      stageName: Prod
+      env: prod
+      dependsOn: [Build, Staging]
+      serviceConnection: ${{ variables.serviceConnection }}
